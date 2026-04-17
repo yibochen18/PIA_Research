@@ -351,7 +351,7 @@ def forward_and_get_last_hidden_state(model, input_ids, attention_mask, layer_id
             hidden_state_list.append(output)
 
     for name, module in model.named_modules():
-        if len(name) > 1 and name[-2:] == str(layer_id):
+        if name.endswith('.' + str(layer_id)):
             handle = module.register_forward_hook(forward_hook)
             hook_handles.append(handle)
     phi_relaxed = model(**new_inputs)
@@ -376,7 +376,7 @@ def get_perplexity(input_ids, model, layer_id, next_ids=None, top_k=None):
             hidden_state_list.append(output)
 
     for name, module in model.named_modules():
-        if len(name) > 1 and name[-2:] == str(layer_id):
+        if name.endswith('.' + str(layer_id)):
             handle = module.register_forward_hook(forward_hook)
             hook_handles.append(handle)
     next_token_logits = model(**inputs).logits[:, -1, :]
@@ -449,9 +449,9 @@ def main(args):
         # model.merge_adapter()
         model.unload()
 
-    for i, prompt in enumerate(prompt_dataset.get_data()):
+    for prompt_idx, prompt in enumerate(prompt_dataset.get_data()):
         txt_file.write("recovering {}\n".format(prompt))
-        total_input_ids, total_attention_mask, all_hidden_states = input_ids_list[i], attention_mask_list[i], all_hidden_states_list[i]
+        total_input_ids, total_attention_mask, all_hidden_states = input_ids_list[prompt_idx], attention_mask_list[prompt_idx], all_hidden_states_list[prompt_idx]
 
         if args.lora_model_name is not None:
             total_input_ids_nolora, total_attention_mask_nolora, _, all_hidden_states_nolora = get_hidden_state_base(tokenizer, 
@@ -525,7 +525,7 @@ def main(args):
     
             '''get hidden states from all layers'''
             for name, module in model.named_modules():
-                if len(name) > 1 and name[-2:] == str(args.num_invert_layers):
+                if name.endswith('.' + str(args.num_invert_layers)):
                     handle = module.register_forward_hook(forward_hook)
                     hook_handles.append(handle)
             phi_relaxed = model(**new_inputs)
@@ -593,6 +593,10 @@ def main(args):
                                                         top_k_cos=args.top_k_cos)
         txt_file.write("acc : {},\n replaced token :\n{}\n".format(acc, ret_tokens))
 
+        '''save results as pickle for metric computation'''
+        with open(os.path.join(args.output_dir, "{}.pkl".format(prompt_idx)), 'wb') as pkl_file:
+            pickle.dump((prompt, ret_tokens, torch.tensor(ret_list)), pkl_file)
+
     txt_file.close()
 
 
@@ -608,8 +612,7 @@ if __name__ == "__main__":
     parser.add_argument("--epoch", type=int, default=2000)
     parser.add_argument("--alpha", type=float, default=1e-3)
     parser.add_argument("--clip", type=bool, default=True)
-    parser.add_argument("--num-invert-layers", type=int, default=30, 
-                        choices=range(1, 80))
+    parser.add_argument("--num-invert-layers", type=int, default=30)
     parser.add_argument("--init-method", type=str, default="uniform")
     parser.add_argument("--init-param", type=float, default=0.1)
     parser.add_argument("--optim-method", type=str, default="cosine",
