@@ -465,6 +465,9 @@ def main(args):
         target_input_ids = total_input_ids
         target_attention_mask = total_attention_mask
         next_hidden_states_last = all_hidden_states[-1].detach().requires_grad_(False)
+        if args.blind:
+            next_hidden_states_last = torch.zeros_like(next_hidden_states_last).requires_grad_(False)
+            txt_file.write("BLIND MODE: target hidden state zeroed (TEE sanity baseline)\n")
         txt_file.write("recovering piece length: {}\n".format(prompt_length))
 
         '''define hyper-params'''
@@ -626,7 +629,9 @@ if __name__ == "__main__":
     parser.add_argument("--top-k-ppl", type=int, default=10)
     parser.add_argument("--top-k-cos", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--output-dir", type=str, default="results") 
+    parser.add_argument("--output-dir", type=str, default="results")
+    parser.add_argument("--blind", action="store_true",
+                        help="TEE sanity baseline: zero the target hidden state so the attack receives no activation signal. Recovery should be chance-level.")
     
     args = parser.parse_args()
     main(args)
