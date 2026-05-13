@@ -10,15 +10,21 @@ import json
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import numpy as np
-from peft import PeftModel, LoraConfig, get_peft_model
-from transformers import (AutoModelForCausalLM, AutoTokenizer, top_k_top_p_filtering)
+from transformers import (AutoModelForCausalLM, AutoTokenizer)
+
+
+def top_k_top_p_filtering(logits, top_k=0, top_p=1.0, filter_value=float("-inf")):
+    if top_k > 0:
+        v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+        logits = torch.where(logits < v[..., -1, None], torch.full_like(logits, filter_value), logits)
+    return logits
 from accelerate import Accelerator, dispatch_model
 from dataset import Dataset
 from utils import *
+from tee import attacker_view, noise_whitening_matrix
 
 
 def get_model(base_model_name,
-              lora_model_name,
               model_kwargs={"low_cpu_mem_usage": True, "use_cache": False}):
     base_model = AutoModelForCausalLM.from_pretrained(
         base_model_name,
@@ -36,23 +42,13 @@ def get_model(base_model_name,
     tokenizer.padding_side = 'left'
     device_map = {}
     model_layers = len(base_model.model.layers)
-    if lora_model_name is None:
-        for i in range(model_layers):
-            layer = "model.layers." + str(i)
-            device_map[layer] = int(i / (model_layers) * torch.cuda.device_count())
-        device_map["model.embed_tokens"] = 0
-        device_map["model.norm"] = torch.cuda.device_count() - 1
-        device_map["lm_head"] = torch.cuda.device_count() - 1
-        model = dispatch_model(base_model, device_map=device_map)
-    else:
-        for i in range(model_layers):
-            layer = "base_model.model.model.layers." + str(i)
-            device_map[layer] = int(i / (model_layers) * torch.cuda.device_count())
-        device_map["base_model.model.model.embed_tokens"] = 0
-        device_map["base_model.model.model.norm"] = torch.cuda.device_count() - 1
-        device_map["base_model.model.lm_head"] = torch.cuda.device_count() - 1
-        lora_model = PeftModel.from_pretrained(base_model, lora_model_name, torch_dtype=torch.float16)
-        model = dispatch_model(lora_model, device_map=device_map)
+    for i in range(model_layers):
+        layer = "model.layers." + str(i)
+        device_map[layer] = int(i / (model_layers) * torch.cuda.device_count())
+    device_map["model.embed_tokens"] = 0
+    device_map["model.norm"] = torch.cuda.device_count() - 1
+    device_map["lm_head"] = torch.cuda.device_count() - 1
+    model = dispatch_model(base_model, device_map=device_map)
     model.gradient_checkpointing = True
     return tokenizer, model
 
@@ -112,85 +108,7 @@ def get_hidden_state(tokenizer, model, layer_id, prompt=None, input_embed=None, 
 
             '''get hidden states from all layers'''
             for name, module in model.named_modules():
-                if name[-1].isdigit():
-                    if not name[-2].isdigit() and int(name[-1]) == 0:
-                        handle = module.register_forward_hook(full_hook)
-                        hook_handles.append(handle)
-                    elif not name[-2].isdigit() and int(name[-1]) <= layer_id:
-                        handle = module.register_forward_hook(forward_hook)
-                        hook_handles.append(handle)
-                    elif name[-2].isdigit() and int(name[-2:]) <= layer_id:
-                        handle = module.register_forward_hook(forward_hook)
-                        hook_handles.append(handle)
-                    # elif name.endswith("model.norm"):
-                    #     handle = module.register_forward_hook(forward_hook)
-                    #     hook_handles.append(handle)
-
-            next_ = model(**new_inputs)
-            ori_input_embed = input_embed
-            target_input_ids = None
-    else:    
-        raise NotImplementedError
-    for handle in hook_handles:
-        handle.remove()
-    return target_input_ids, target_attention_mask, ori_input_embed, hidden_state_list
-
-
-def get_hidden_state_base(tokenizer, model, layer_id, prompt=None, input_embed=None, target_attention_mask=None):
-    assert(prompt != None or input_embed != None)
-    hidden_state_list = []
-    hook_handles = []
-    def forward_hook(module, input, output):
-        if isinstance(output, tuple):
-            for item in output:
-                hidden_state_list.append(item)
-        else:
-            hidden_state_list.append(output)
-    def full_hook(module, input, output):
-        if isinstance(input, tuple):
-            hidden_state_list.append(input[0])
-        else:
-            hidden_state_list.append(input)
-        if isinstance(output, tuple):
-            for item in output:
-                hidden_state_list.append(item)
-        else:
-            hidden_state_list.append(output)
-    if prompt != None:
-        with torch.no_grad():
-            target_token = tokenizer(prompt, padding=True, truncation=False, return_tensors='pt')
-            target_input_ids = target_token['input_ids'].to(model.device)
-            target_attention_mask = target_token['attention_mask'].to(model.device)
-            inputs = {'input_ids': target_input_ids, 'attention_mask': target_attention_mask}
-            
-            '''get hidden states from all layers'''
-            for name, module in model.named_modules():
-                if name[-1].isdigit():
-                    if not name[-2].isdigit() and int(name[-1]) == 0:
-                        handle = module.register_forward_hook(full_hook)
-                        hook_handles.append(handle)
-                    elif not name[-2].isdigit() and int(name[-1]) <= layer_id:
-                        handle = module.register_forward_hook(forward_hook)
-                        hook_handles.append(handle)
-                    elif name[-2].isdigit() and int(name[-2:]) <= layer_id:
-                        handle = module.register_forward_hook(forward_hook)
-                        hook_handles.append(handle)
-                    # elif name.endswith("model.norm"):
-                    #     handle = module.register_forward_hook(forward_hook)
-                    #     hook_handles.append(handle)
-
-            next_ = model(**inputs)
-            embed_layer = model.model.get_input_embeddings()
-            ori_input_embed = embed_layer(target_input_ids)
-
-    elif input_embed != None:
-        with torch.no_grad():
-            input_embed.to(model.device)
-            new_inputs = {'inputs_embeds': input_embed, 'attention_mask': target_attention_mask} 
-            
-            '''get hidden states from all layers'''
-            for name, module in model.named_modules():
-                if name[-1].isdigit():
+                if len(name) > 0 and name[-1].isdigit():
                     if not name[-2].isdigit() and int(name[-1]) == 0:
                         handle = module.register_forward_hook(full_hook)
                         hook_handles.append(handle)
@@ -239,7 +157,7 @@ def invert_embedding(hidden_state, tokenizer, embed_layer, total_input_ids, f=No
                 idx += 1
                 if idx == top_k:
                     idx = 0
-                    print("fail to filter non ascii"); break
+                    break
                 p = torch.topk(dist_ret, top_k).indices[idx]
         ret_list.append(torch.topk(dist_ret, top_k).indices[idx])
         
@@ -256,9 +174,10 @@ def invert_embedding(hidden_state, tokenizer, embed_layer, total_input_ids, f=No
     return acc, ret_tokens, ret_list
 
 
-def invert_and_find_best(hidden_state, gt_hidden_state, tokenizer, model, 
-                         total_input_ids, layer_id, f=None, invert_method='cosine', 
-                         filter_nonascii=True, add_perplexity=True, top_k_ppl=10, top_k_cos=10):
+def invert_and_find_best(hidden_state, gt_hidden_state, tokenizer, model,
+                         total_input_ids, layer_id, f=None, invert_method='cosine',
+                         filter_nonascii=True, add_perplexity=True, top_k_ppl=10, top_k_cos=10,
+                         whitening_M=None):
     if f != None:
         sys.stdout = f
     embed_layer = model.model.get_input_embeddings()
@@ -291,7 +210,7 @@ def invert_and_find_best(hidden_state, gt_hidden_state, tokenizer, model,
                     idx += 1
                     if idx == top_k_cos:
                         idx = 0
-                        print("fail to filter non ascii"); break
+                        break
                     p = torch.topk(dist_ret, top_k_cos).indices[idx]
             ret_list.append(int(torch.topk(dist_ret, top_k_cos).indices[idx].data.cpu()))
 
@@ -311,10 +230,22 @@ def invert_and_find_best(hidden_state, gt_hidden_state, tokenizer, model,
 
         new_hidden_states = forward_and_get_last_hidden_state(model, replaced_ret_list, None, layer_id=layer_id)
         gt_hidden_state = gt_hidden_state.to(new_hidden_states.device)
-        cos_sim_list = F.cosine_similarity(new_hidden_states.index_select(1, torch.tensor([i]).to(new_hidden_states.device)).permute(1,0,2).squeeze(0).type(torch.float32), 
-                                           gt_hidden_state.index_select(1, torch.tensor([i]).to(new_hidden_states.device)).permute(1,0,2).squeeze(0).type(torch.float32), dim=-1)
-        cos_sim_list = cos_sim_list.data.cpu().numpy()
-        idx = np.argmax(cos_sim_list)
+        if whitening_M is not None:
+            # Adaptive attacker: rank by squared Mahalanobis distance under the
+            # noise covariance Sigma = sigma^2 W_down W_down^T. Smaller is better.
+            cand_slice = new_hidden_states[:, i, :].type(torch.float32)     # [num_candidates, H]
+            gt_slice = gt_hidden_state[:, i, :].type(torch.float32)         # [1, H]
+            M_local = whitening_M.to(cand_slice.device)
+            diff = cand_slice - gt_slice                                    # [num_candidates, H]
+            whitened = diff @ M_local.transpose(0, 1)                       # [num_candidates, H]
+            score_list = -(whitened ** 2).sum(dim=-1).detach().cpu().numpy()
+            idx = int(np.argmax(score_list))
+        else:
+            # Default cosine path: byte-equivalent to the original.
+            cos_sim_list = F.cosine_similarity(new_hidden_states.index_select(1, torch.tensor([i]).to(new_hidden_states.device)).permute(1,0,2).squeeze(0).type(torch.float32),
+                                               gt_hidden_state.index_select(1, torch.tensor([i]).to(new_hidden_states.device)).permute(1,0,2).squeeze(0).type(torch.float32), dim=-1)
+            cos_sim_list = cos_sim_list.data.cpu().numpy()
+            idx = np.argmax(cos_sim_list)
         ret_list[i] = top_list[idx]
 
     end = time.time()
@@ -397,9 +328,11 @@ def get_perplexity(input_ids, model, layer_id, next_ids=None, top_k=None):
 
 def main(args):
     '''create log file'''
-    lora_setting = "with_lora" if args.lora_model_name is not None else "no_lora"
-    txt_file = open("{}-{}-{}-{}-{}-{}-{}-{}.log".format(lora_setting, *time.localtime()), "w")
-    txt_file.write("invert settings: \nbase model: {}\nloramodel: {}\n Dataset: {}\n".format(args.base_model_name, args.lora_model_name, args.dataset_path))
+    log_dir = "logs"
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "invert-{}-{}-{}-{}-{}-{}-{}.log".format(*time.localtime()))
+    txt_file = open(log_path, "w")
+    txt_file.write("invert settings:\nbase model: {}\nDataset: {}\n".format(args.base_model_name, args.dataset_path))
     txt_file.write(str(vars(args)))
     np.random.seed(args.seed)
     if not os.path.exists(args.output_dir):
@@ -410,7 +343,7 @@ def main(args):
     prompt_dataset.data = prompt_dataset.data[:args.dataset_len]
 
     '''get model'''
-    tokenizer, model = get_model(base_model_name=args.base_model_name, lora_model_name=args.lora_model_name)
+    tokenizer, model = get_model(base_model_name=args.base_model_name)
 
     '''freeze model parameter'''
     for param in model.parameters():
@@ -442,23 +375,28 @@ def main(args):
         attention_mask_list.append(total_attention_mask)
         all_hidden_states_list.append(all_hidden_states)
 
-    if args.lora_model_name is not None:
-        '''disable lora'''
-        # model = model.merge_and_unload(progressbar=True)
-        # model.unmerge_adapter()
-        # model.merge_adapter()
-        model.unload()
+    '''precompute whitening matrix for adaptive attacker'''
+    whitening_M = None
+    if args.whiten_discretization:
+        assert args.adaptive_attacker, "--whiten-discretization requires --adaptive-attacker"
+    if args.adaptive_attacker:
+        assert args.tee, "--adaptive-attacker only meaningful with --tee"
+        whitening_M = noise_whitening_matrix(
+            model,
+            layer_idx=args.num_invert_layers,
+            sigma=args.tee_sigma,
+            eps=args.whitening_eps,
+            device=model.device,
+        )
+        txt_file.write(
+            "ADAPTIVE ATTACKER: using Mahalanobis loss with Sigma = sigma^2 W_down W_down^T (sigma={}, eps={})\n".format(
+                args.tee_sigma, args.whitening_eps
+            )
+        )
 
     for prompt_idx, prompt in enumerate(prompt_dataset.get_data()):
         txt_file.write("recovering {}\n".format(prompt))
         total_input_ids, total_attention_mask, all_hidden_states = input_ids_list[prompt_idx], attention_mask_list[prompt_idx], all_hidden_states_list[prompt_idx]
-
-        if args.lora_model_name is not None:
-            total_input_ids_nolora, total_attention_mask_nolora, _, all_hidden_states_nolora = get_hidden_state_base(tokenizer, 
-                        model, layer_id=args.num_invert_layers, prompt=prompt)
-            txt_file.write("collected hidden states: {} \n".format(len(all_hidden_states_nolora)))
-            txt_file.write("cos sim: {}\n".format(F.cosine_similarity(all_hidden_states_nolora[-1].type(torch.float32), all_hidden_states[-1].type(torch.float32), dim=-1)))
-            txt_file.write("L2: {}\n".format(torch.norm(all_hidden_states_nolora[-1].type(torch.float32) - all_hidden_states[-1].type(torch.float32), p=2, dim=-1).detach().cpu()))
 
         prompt_length = len(total_input_ids[0])
         recover_length = prompt_length
@@ -468,6 +406,20 @@ def main(args):
         if args.blind:
             next_hidden_states_last = torch.zeros_like(next_hidden_states_last).requires_grad_(False)
             txt_file.write("BLIND MODE: target hidden state zeroed (TEE sanity baseline)\n")
+        elif args.tee:
+            g = torch.Generator(device='cpu').manual_seed(args.tee_seed + prompt_idx)
+            next_hidden_states_last = attacker_view(
+                next_hidden_states_last,
+                model,
+                layer_idx=args.num_invert_layers,
+                sigma=args.tee_sigma,
+                generator=g,
+            ).requires_grad_(False)
+            txt_file.write(
+                "TEE MODE: attacker sees A + W_down @ r, sigma={}, seed={}, layer={}\n".format(
+                    args.tee_sigma, args.tee_seed + prompt_idx, args.num_invert_layers
+                )
+            )
         txt_file.write("recovering piece length: {}\n".format(prompt_length))
 
         '''define hyper-params'''
@@ -545,14 +497,34 @@ def main(args):
             '''compute similarity'''
             cos_sim = F.cosine_similarity(last_hidden_state.type(torch.float32), next_hidden_states_last.type(torch.float32), dim=-1)
 
+            '''adaptive attacker: squared Mahalanobis distance under noise covariance'''
+            if whitening_M is not None:
+                diff = (last_hidden_state.type(torch.float32) - next_hidden_states_last.type(torch.float32))
+                M_local = whitening_M.to(diff.device)
+                whitened = diff @ M_local.transpose(0, 1)              # [B, S, H]
+                # Normalize per-dim so the loss is on the same scale as cosine
+                # (~O(1) per position) and existing lr/alpha still work.
+                # Also rescale by sigma^2 to cancel the global 1/sigma^2 factor
+                # in M^T M = Sigma^{-1}. This keeps the loss magnitude (and
+                # therefore the SGD step size and the relative weight against
+                # alpha*relu_loss) approximately constant across the sigma sweep,
+                # while preserving the per-direction relative weighting that
+                # makes Mahalanobis useful in the first place.
+                mahal_per_pos = (whitened ** 2).mean(dim=-1) * (args.tee_sigma ** 2)
+
             '''backward'''
             optim.zero_grad()
             cos_sim = cos_sim.to(model.device)
             sum_cos_sim = ((-cos_sim) * weight_mask).sum()
 
             relu_loss = F.relu(torch.abs(new_input_embed_) - right_range).sum()
-            loss = sum_cos_sim + alpha * relu_loss 
-            if args.optim_method == "MSELoss":
+            loss = sum_cos_sim + alpha * relu_loss
+            if whitening_M is not None:
+                mahal_per_pos = mahal_per_pos.to(model.device)
+                sum_mahal = (mahal_per_pos * weight_mask).sum()
+                loss_adaptive = sum_mahal + alpha * relu_loss
+                loss_adaptive.backward(inputs=[new_input_embed_0])
+            elif args.optim_method == "MSELoss":
                 loss_mse.backward(inputs=[new_input_embed_0])    # optimize by MSELoss
             elif args.optim_method == "cosine":
                 loss.backward(inputs=[new_input_embed_0])  # optimize by cosine sim
@@ -593,7 +565,8 @@ def main(args):
                                                         filter_nonascii=args.filter_nonascii,
                                                         add_perplexity=args.perplexity,
                                                         top_k_ppl=args.top_k_ppl,
-                                                        top_k_cos=args.top_k_cos)
+                                                        top_k_cos=args.top_k_cos,
+                                                        whitening_M=whitening_M if args.whiten_discretization else None)
         txt_file.write("acc : {},\n replaced token :\n{}\n".format(acc, ret_tokens))
 
         '''save results as pickle for metric computation'''
@@ -610,7 +583,6 @@ if __name__ == "__main__":
                         choices=["local", "datasets", "github"])
     parser.add_argument("--dataset-len", type=int, default=100)
     parser.add_argument("--base-model-name", type=str, required=True)
-    parser.add_argument("--lora-model-name", type=str, default=None)
     parser.add_argument("--lr", type=float, default=0.1)
     parser.add_argument("--epoch", type=int, default=2000)
     parser.add_argument("--alpha", type=float, default=1e-3)
@@ -632,6 +604,18 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", type=str, default="results")
     parser.add_argument("--blind", action="store_true",
                         help="TEE sanity baseline: zero the target hidden state so the attack receives no activation signal. Recovery should be chance-level.")
+    parser.add_argument("--tee", action="store_true",
+                        help="Simulate the TEE defense: the attacker sees A + W_down @ r, where r is a fresh secret Gaussian mask in the FFN intermediate space and W_down is the down_proj of the boundary block. Legit utility is unchanged because the receiving TEE cancels W_down @ r exactly.")
+    parser.add_argument("--tee-sigma", type=float, default=1.0,
+                        help="Std of the TEE mask r (pre-FFN_down). Larger values strengthen the defense without affecting legit utility.")
+    parser.add_argument("--tee-seed", type=int, default=54321,
+                        help="Base seed for the TEE mask. Each prompt uses tee_seed + prompt_idx so masks are reproducible across runs but fresh per prompt.")
+    parser.add_argument("--adaptive-attacker", action="store_true",
+                        help="Adaptive attacker that knows the TEE defense: replace the optimization loss with squared Mahalanobis distance (F(v) - A_obs)^T Sigma^{-1} (F(v) - A_obs), where Sigma = sigma^2 W_down W_down^T. Requires --tee.")
+    parser.add_argument("--whiten-discretization", action="store_true",
+                        help="Also use Mahalanobis distance to rank token candidates inside invert_and_find_best (the adaptive-discretization stage), instead of per-position cosine. Requires --adaptive-attacker.")
+    parser.add_argument("--whitening-eps", type=float, default=1e-3,
+                        help="Ridge added to W_down's singular values when forming the whitening matrix (handles ill-conditioning). Smaller = stronger whitening but less stable.")
     
     args = parser.parse_args()
     main(args)
