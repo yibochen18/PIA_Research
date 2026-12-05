@@ -12,6 +12,15 @@
 
 ![overview](img/overview.jpg)
 
+## 📌 This fork: TEE noise-mask defense and RAG final project
+
+This repository extends the original PIA code with a defense (a TEE adds fresh Gaussian noise to every activation it sends to an untrusted GPU) and a final project testing whether that defense holds when the attacker knows the RAG corpus.
+
+- **Project write-up, results and how to reproduce:** [docs/RAG_FINAL_PROJECT.md](docs/RAG_FINAL_PROJECT.md)
+- **Full research log:** [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)
+
+The original README follows.
+
 ## ⚡️ Abstract
 
 Large language models (LLMs) have been widely applied for their remarkable capability of content generation. However, the practical use of open-source LLMs is hindered by high resource requirements, making deployment expensive and limiting widespread development. The collaborative inference is a promising solution for this problem, in which users collaborate by each hosting a subset of layers and transmitting intermediate activation. Many companies are building collaborative inference platforms to reduce LLM serving costs, leveraging users' underutilized GPUs. Despite widespread interest in collaborative inference within academia and industry, the privacy risks associated with LLM collaborative inference have not been well studied. This is largely because of the challenge posed by inverting LLM activation due to its strong non-linearity.

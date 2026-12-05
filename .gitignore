@@ -183,3 +183,7 @@ cython_debug/
 .pypirc
 
 full_keywords.txt
+# Local symlinks and regenerable data (final project)
+/llama
+/skytrax-reviews-dataset
+data/rag*/rag_data.pt

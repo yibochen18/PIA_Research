@@ -12,6 +12,15 @@ This repo started as the reference code for **Prompt Inversion Attack (PIA)**, Q
 | `tee.py` | Software simulation of the mask *as seen by the attacker in the first sweep* (`attacker_view`), and the whitening matrix for the Mahalanobis (adaptive) attacker (`noise_whitening_matrix`). |
 | `run_sigma_sweep.sh` | First σ sweep: baseline, plus naive and adaptive attackers at 5 values of σ. Writes `results/sweep/*` and `SUMMARY.txt`. |
 | `gpu_view_attack.py` | Second experiment: candidate-discrimination attack on the tensors the GPU actually holds, at every layer (Part 5). |
+| `analyze_fewlayers.py` | Part 9e: doc-ID vs number of observed layers (1/2/4/8/16/32), BM25 shortlist and full corpus, offline. |
+| `rag_scratch_attack.py` | Part 9g: realistic from-scratch beam attacker (no true tokens), natural questions, corpus and no-corpus settings. |
+| `run_rag_pia.sh`, `analyze_rag_pia.py` | Part 9g: original PIA (`invert.py`) on RAG prompts with natural questions, scored per span. |
+| `build_rag_data.py` | Part 9: Skytrax → fixed 128-token chunks, user questions (natural via `--questions-jsonl`, or templates), own BM25 retriever, top-100 candidates → `data/rag*/rag_data.pt`. |
+| `rag_docid_attack.py` | Part 9: one forward pass per candidate chunk; records ‖D‖² and ⟨D,u⟩ per view, layer and prefix length. |
+| `analyze_docid.py` | Part 9: offline sweep over σ (global or per-layer ratio), K, layer slice, view and length. |
+| `rag_fullcorpus_scan.py`, `run_fullcorpus_stage2.sh`, `analyze_fullcorpus.py` | Part 9e: doc-ID against the whole corpus (scan, then exact simulation on the nearest chunks, plus a tail bound). |
+| `plot_final.py` | Part 9f: **final presentation figures** (realistic attacker, full corpus, fp16/bf16/fp32) → `results/rag_figures/final*.png`. |
+| `bench_fp32.py` | Part 9b addendum: fp16 / bf16 / fp32 / TF32 matmul speed for Llama-7B FFN shapes on the local GPU. |
 | `utility_check.py` | Third experiment: the full masked forward pass in fp16, giving perplexity, top-1 agreement and KL against the clean model, swept over σ (Part 6). Supports `--sigma-mode rms`. |
 | `calibrate_rms.py` | Measures the per-layer RMS of the GPU-visible tensors on held-out prompts [200:250] and writes `results/rms_llama7b.json`. This file is what `--sigma-mode rms` uses (Part 5c). |
 | `get_nerr.py` | Extracts named entities from ground-truth prompts (HF `roberta-large-ner-english`) and writes `keywords.json`. |
@@ -44,6 +53,11 @@ This log records how the defense and its evaluation evolved. Earlier conclusions
 | 2026-11-22 | Experiment 2b: participant slices of 2/4/8 layers (Part 5b). | Leakage grows steadily with depth. At σ=10 the first layers are safe and the last layers leak 93–98%. Conclusion: a single global σ is badly allocated. |
 | 2026-11-22 | Experiment 4: **per-layer σ = ratio × RMS**, attack and utility (Part 5c). | The goal was to spend noise where it is needed. Result: a **clear improvement on both axes over a global σ**. At ratio 300 (+1.9% perplexity), every 2/4/8-layer participant slice is near chance (≤9%), versus 39–58% for global σ=30 at +4% perplexity. The attacker that pools all 32 layers still recovers 26% (MAP 58% vs a 40% prior). So per-layer σ is the default from now on, and the single-machine / all-layer case remains open. |
 | 2026-11-22 | Linked to the final project (RAG corpus-aware attacker; see the proposal). | Today's tools (candidate discrimination pooled over layers, slices, fp16 utility, per-layer σ) carry over directly to the doc-ID attack. Expectation: pooling over a whole document's tokens will break the mask at much larger ratios than single-token recovery does. |
+| 2026-11-22 | **Final project, Experiment 9a: corpus-aware doc-ID attack** (Part 9). Fixed 128-token chunks, so that shape does not leak length. | At ratio 300 (+1.9% perplexity), which hides single tokens, the retrieved document is identified 100% of the time (K=100) from any 8-layer slice, and 91–95% from a single layer. Near chance needs ratio ≳3000–10000, far beyond the +28% perplexity of ratio 1000. **The σ needed breaks fp16 (proposal outcome 3).** |
+| 2026-11-22 | **Experiment 9e: full-corpus attacker** (all 23,533 chunks, not the BM25 top-100). | Proven lower bound 1.000 (40/40 queries) at ratio 300 for every 8-layer slice. The near set drops only at ratio ≥1000, which fp16 cannot afford anyway. **The shortlist assumption was not inflating 9a.** |
+| 2026-11-26 | **Experiment 9g: realistic attacker.** Natural questions; beam search from its own guesses, no oracle prefix; original PIA trimmed to a sanity check. | Done 2026-11-27. At ratio 300 (fp16 limit): with the corpus, 85% of the whole prompt (doc 100%, question 5–11% vs 3% guessing); without the corpus, ~1% (= guessing). fp32 tolerates the noise needed (9b). |
+| 2026-11-27 | **fp32 speed on RTX 4090** (9b addendum, `bench_fp32.py`). | GPU matmuls cost 2.6–3.9× vs fp16 (≈3× typical), not the A100/H100 ~16×. fp32 is a practical fix on consumer cards, but a costly one on data-center cards. |
+| 2026-12-05 | **Dropped the oracle-prefix token attacker (old 9c/9d) from the project.** | It was handed the true earlier tokens and run on template questions, so it measured an upper bound, not a real attacker. 9g's from-scratch attacker replaces it everywhere; its sections, figures (`plot_rag.py` fig1/fig5) and script (`rag_token_attack.py`) are no longer part of the project. |
 
 ---
 
@@ -360,3 +374,224 @@ The ~0.4% disagreement at tiny σ comes from the fp32 TEE path differing slightl
 3. ~~Per-layer σ~~: done (Part 5c). It is now the default allocation. Possible follow-ups: optimize the per-layer allocation beyond plain proportionality; add bf16 to the utility check (fewer mantissa bits, so likely more costly).
 4. **Slalom-style masking.** Use fixed-point arithmetic and a uniform mask over a finite field. This gives exact cancellation and makes each view information-theoretically hidden, which fixes both the utility and the pooling problem.
 5. Systems cost: real TEE timing, and the overhead of transfers between the CPU/TEE and the GPU.
+
+---
+
+## 9. Final project: corpus-aware attacker on RAG prompts (branch `rag-final-project`)
+
+*Short overview, status and headline numbers: [RAG_FINAL_PROJECT.md](RAG_FINAL_PROJECT.md). This part is the detailed log.*
+
+Proposal: *"Can Noise Masking Stop Prompt Recovery When the Attacker Knows the RAG Corpus?"* (Yibo Chen, Michael Zhou, Kevin Mo). In RAG, the retrieved document makes up most of the prompt. An attacker who knows the corpus does not have to invert those tokens. It only has to decide *which* of K candidate documents was retrieved, a statistical test whose evidence accumulates across tokens, dimensions, the two views and every layer. The question: **is the σ that stops this test below the σ at which fp16/bf16 masking stops being lossless?**
+
+### Threat model for this project
+
+There are two views of the same model, and both hold at once. In Petals-style collaborative inference, **each participant's GPU is a separate honest-but-curious adversary**. Every participant has a TEE, and hidden states travel between participants only TEE-to-TEE over attested, encrypted channels. The additive mask protects the handoff from each TEE to **its own GPU**, not the link between participants. Each GPU therefore sees the masked up_in/down_in (Part 3) **for the layers it hosts**. A single-machine run that pools all 32 layers is the worst case: one participant hosting the whole model. Observing a slice of 8 layers is the realistic Petals case. Hence the layer-slice tables below.
+
+### Design decisions
+
+- **Corpus: Skytrax reviews.** One review is one document, with a header `"<Airline> (<cabin>) review: <content>"`.
+- **Fixed-length chunks (128 Llama tokens).** Each document is truncated to exactly `--chunk-len` tokens, and shorter reviews are dropped (23,533 of 38,520 remain). *Why:* the GPU sees every tensor's shape. A variable-length document would reveal its token count whatever σ is, and that count alone would rule out most candidates. Fixed chunks, which are standard in RAG anyway, close this side channel, so every candidate has the same shape as the true document. The canonical document is the token-id chunk, and prompts are assembled from ids, so the victim and the attacker use identical ids.
+- **Prompt:** `[BOS] "Use the following document to answer the question.\nDocument:" <chunk> "\nQuestion:" <query> "\nAnswer:"`. The document precedes the query, so under causal attention its activations do not depend on the query.
+- **Queries:** the doc-ID runs (9a, 9e) used 200 template queries over airline × cabin × aspect, one per retrieved document; doc-ID does not depend on the query, because the document precedes it. The question attacks (9g) use 220 natural, LLM-written questions instead.
+- **Retriever:** BM25 (own implementation, `build_rag_data.py`). The retrieved document is the top-1 hit. **Decoys are ranks 2..K**, the retriever's other top hits, and 67% of them are reviews of the same airline, so they are hard negatives.
+- **Victim vs attacker activations:** the victim's tensors come from the full prompt (with the query). The attacker's candidate tensors come from its own forward passes without the query. The true candidate's distance is therefore a small numeric residual, not exactly 0, as it would be in practice.
+
+### 9a. Document identification (`rag_docid_attack.py`, `analyze_docid.py`)
+
+The ML decision under isotropic Gaussian noise is min_c Σ‖Z_c − O‖², summed over the selected views, layers and chunk positions. With O = Z_t + σu and D_c = Z_c − Z_t, this equals ‖D_c‖² − 2σ⟨D_c, u⟩ + (a term common to every candidate). So **one forward pass per candidate** records a = ‖D_c‖² and b_t = ⟨D_c, u_t⟩ for T = 16 noise draws, per view, layer and chunk-prefix length. Every (σ, K, layer set, view, length) cell is then computed offline. The noise u is fresh per query, per crossing and per position, and shared across candidates, as it is for a real attacker.
+
+Reported: doc-ID accuracy (chance = 1/K), and token accuracy over the retrieved span (positional match between the guessed chunk and the true chunk; a random decoy gives the floor). These are broken down by K ∈ {2, 10, 100}, by layers observed (all, 8-layer slices, single layers), by view, and by chunk tokens observed.
+
+```bash
+llama/bin/python build_rag_data.py                       # -> data/rag/rag_data.pt
+tmux new-session -d -s ragdocid 'HF_HUB_OFFLINE=1 llama/bin/python rag_docid_attack.py 2>&1 | tee logs/ragdocid.log'
+llama/bin/python analyze_docid.py                        # -> results/rag_docid/SUMMARY.txt
+```
+
+#### 9a results (2026-11-22, 200 queries, K up to 100 BM25 decoys, 128-token chunks, 16 mask draws per query)
+
+`results/rag_docid/SUMMARY_rms.txt` (per-layer σ = ratio × RMS, the current default) and `SUMMARY_global.txt`. Sanity check: the true candidate's own pooled ‖D‖² (victim's activations vs the attacker's recomputation) is about 10, against about 5.4 million for the nearest decoy. So the attacker's recomputation matches what the victim's GPU saw to within numerical noise.
+
+**Doc-ID accuracy, K = 100 (chance 0.01), per-layer σ:**
+
+| ratio (noise / RMS) | fp16 utility (Part 5c) | All 32 layers | Any 8-layer slice (L0–7 … L24–31) | Single layer (L0 / L16 / L31) |
+|---|---|---|---|---|
+| 100 | +0.2% perplexity | 1.000 | 1.000 | 1.000 |
+| **300** | **+1.9% perplexity** (setting that protects tokens) | **1.000** | **1.000** | 0.91–0.95 |
+| 1000 | +28% perplexity | 1.000 | 0.83–0.87 | 0.12–0.13 |
+| 3000 | fp16 overflows (NaN) | 0.47 | 0.11 | 0.02 |
+| 10000 | | 0.04 | 0.02–0.03 | 0.01 |
+
+With a global σ: at σ = 30 (+4% perplexity), every 8-layer slice is at 1.000. At σ = 100 the model is already broken (Part 6), and the slices are at 0.53–1.00.
+
+**K and length (per-layer σ, all layers):** K = 2 is still at 0.96 at ratio 3000. In the first 8 tokens a document can't be told apart from same-airline decoys, because they share the header. At ratio 300, 16 tokens are enough (0.93), and 32 tokens give 1.000.
+
+**Findings:**
+1. **At the setting that hides single tokens, document identification is fully successful.** At ratio 300 a realistic attacker without the corpus recovers ~1% of tokens, the same as guessing (9g). On the same slices, the retrieved document is identified 100% of the time out of 100 hard decoys. So the whole retrieved span (128 tokens) is recovered.
+2. **The σ needed is ~10–30× the per-token requirement.** Every participant slice needs ratio ≳3000 to fall near chance, and the all-layer attacker needs ≳10000. Ratio 1000 already costs +28% perplexity in fp16, and bf16 is broken at 300 (9b). **This is outcome row 3 of the proposal: the σ that stops corpus-aided recovery breaks both fp16 and bf16.**
+3. It matches the √(observed values) scaling argument in the proposal. A single layer and 16 tokens already identify the document at ratio 300, so splitting the model across more participants does not rescue the defense.
+4. **bf16 makes it worse** (9b): it is broken at ratio 300, so in bf16 there is no ratio that is usable *and* hides even a single token from an 8-layer slice.
+5. Implication: Gaussian masking cannot protect RAG content against an attacker who knows the corpus. This needs an exact mask (Slalom-style finite-field, Part 8, step 4) or another tool.
+
+### 9b. Utility side: fp16 vs bf16
+
+This is `utility_check.py` (Part 6) with a new `--gpu-dtype {fp16,bf16}` option: the GPU's masked matmuls run in that dtype, the TEE stays in fp32, and the clean reference stays the fp16 model. A max |Δlogit| column was added; NaN output is reported as inf. Setup: per-layer σ, 50 held-out Skytrax texts. Files: `results/utility/SUMMARY_rms_fp32.txt` (fp16) and `SUMMARY_rms_fp32_gpubf16.txt` (bf16).
+
+| ratio | fp16 perplexity (clean 13.589) | fp16 top-1 unchanged | bf16 perplexity | bf16 top-1 unchanged |
+|---|---|---|---|---|
+| 10 | 13.587 | 0.994 | 13.618 (+0.2%) | 0.973 |
+| 30 | 13.596 | 0.990 | 13.820 (+1.7%) | 0.926 |
+| 100 | 13.614 (+0.2%) | 0.971 | 16.61 (+22%) | 0.774 |
+| 300 | 13.853 (+1.9%) | 0.925 | 19,822 (broken) | 0.004 |
+| 1000 | 17.39 (+28%) | 0.744 | broken | 0 |
+| 3000 | NaN (fp16 overflow) | 0 | broken | 0 |
+
+bf16 has 8 mantissa bits against fp16's 11, so it tolerates about 10× less noise: it is broken at ratio 300, the ratio fp16 handles at +1.9%. fp16, in turn, overflows its range (max 65504) at ratio 3000.
+
+**GPU in fp32** (`utility_check.py --gpu-dtype fp32`, TF32 disabled; log `logs/utilfp32.log`). Clean ppl 13.589.
+
+| ratio | 300 | 1000 | 3000 | 10000 | 30000 | 100000 |
+|---|---|---|---|---|---|---|
+| ppl | 13.588 | 13.590 | 13.589 | 13.592 (+0.02%) | 13.593 (+0.03%) | 13.657 (+0.5%) |
+| top-1 agree | 0.995 | 0.996 | 0.995 | 0.992 | 0.981 | 0.954 |
+
+In fp32 the mask costs essentially nothing up to ratio 10000, where doc-ID is near chance (all layers: 0.006 of the full corpus near set; 8 layers ≈0.003). **The defense is a precision problem, not a fundamental one.** Rounding error scales as ratio × machine epsilon: fp16/TF32 have a 10-bit mantissa (ε≈5e-4), bf16 has 7 bits (ε≈4e-3), and fp32 has 23 bits (ε≈6e-8). Feasibility cost: on an A100, fp32 (non-tensor-core) matmul is ~16× slower than fp16 tensor cores (19.5 vs 312 TFLOPS), and on an H100 it is similar; it also doubles weight memory. TF32 does not help, because it has fp16's mantissa. Even ratio 100000, 10× past what any attacker setting needs, costs only +0.5% perplexity.
+
+**Measured speed on our RTX 4090 (2026-11-27, `bench_fp32.py` → `results/fp32_speed/`).** This supersedes the "~16×" estimate above, which is the A100/H100 datasheet ratio. We timed Llama-7B up_proj/down_proj matmuls at T = 150 / 1024 / 4096 / 16384 tokens, with TF32 off, interleaving dtypes; the GPU was shared with other jobs, so the ratios are the robust number:
+
+| T tokens | fp16 | bf16 | fp32 | TF32 (reference only, can't carry the mask) |
+|---|---|---|---|---|
+| 150 (one RAG prompt) | 1.0× (56 TFLOPS) | 1.0× | **3.7–3.9×** (14.6 TFLOPS) | 2.0× |
+| 1024 | 1.0× (79) | 1.0× | **2.6×** (30) | 2.0× |
+| 4096 | 1.0× (83) | 0.95× | **2.8–3.0×** (29) | 1.9× |
+| 16384 | 1.0× (85) | 0.95× | **2.7–2.9×** (30) | 1.9× |
+
+**fp32 costs ~3× on the GPU matmuls of a consumer card, not 16×**, because the 4090's fp32 non-tensor-core rate (~82 TFLOPS peak) is high relative to its fp16 tensor rate. Not measured: end-to-end latency, which also includes TEE work and transfers, so the real slowdown is ≤3×; and single-token decode, which is memory-bound, so fp32's 2× bytes should cost ~2×. Memory: fp32 weights for 8 layers are ~6.5 GB, which fits on a 24 GB card; the full 7B model (~26 GB) does not fit on one 4090. Data-center GPUs keep the ~16× gap, so whether fp32 is practical depends on the hardware.
+
+### 9e. Full-corpus attacker (`rag_fullcorpus_scan.py`, `run_fullcorpus_stage2.sh`, `analyze_fullcorpus.py`)
+
+**Why.** 9a hands the attacker a shortlist: the BM25 top-100 for the user's query, which is guaranteed to contain the true chunk. A real attacker never sees the query, so it cannot build that list. It must score the true chunk against **all 23,533 chunks**. More decoys means more chances for one to beat the true chunk by luck.
+
+**Method.** There are two stages, plus a bound for what is not simulated.
+1. **Stage 1 (scan).** For 40 queries, one pass over the corpus records the noise-free distance ‖Z_c − Z_t‖² from every chunk to every victim, per view and layer. A chunk's activations do not depend on the query, so one forward pass per chunk serves all 40 victims.
+2. **Stage 2.** The exact Monte Carlo of 9a runs on each query's nearest 200 chunks for every layer set, unioned with its BM25 top-100.
+3. **The rest.** A union bound covers everything else: P(some unsimulated chunk wins) ≤ Σ Φ(−‖D_c‖_w / 2r), where ‖·‖_w weights each layer by 1/RMS². The reported full-corpus accuracy is a **lower bound**: near-set accuracy minus that tail bound.
+
+The analysis also reports whether the BM25 shortlist already contained the hardest decoys (the nearest decoy in the corpus vs the nearest in the top 100).
+
+**Results** (40 queries × all 23,533 chunks, ML, both views, full chunk; `results/rag_fullcorpus/SUMMARY.txt`). The noise-free true chunk is the nearest of all 23,533 in 40/40 queries for every layer set. The nearest decoy in the whole corpus is only ~1% closer than the nearest in the BM25 top-100 (distance ratio 0.987–0.994), so BM25 had already surfaced roughly the hardest decoys.
+
+| layers | metric | r=100 | r=300 | r=1000 | r=3000 |
+|---|---|---|---|---|---|
+| all 32 | BM25 shortlist K=100 | 1.000 | 1.000 | 1.000 | 0.467 |
+| all 32 | **full corpus (≥, proven)** | **1.000** | **1.000** | **0.998** | — |
+| all 32 | near set (~800 nearest, simulated) | 1.000 | 1.000 | 1.000 | 0.239 |
+| 8-layer slices (range) | BM25 shortlist K=100 | 1.000 | 1.000 | 0.83–0.87 | 0.10–0.12 |
+| 8-layer slices | **full corpus (≥, proven)** | **1.000** | **1.000** | — | — |
+| 8-layer slices | near set (simulated) | 1.000 | 1.000 | 0.66–0.69 | 0.02–0.03 |
+| single layer (L0/L16/L31) | near set (simulated) | 1.000 | 0.73–0.88 | 0.02–0.04 | ~0 |
+
+"—" means the union bound is vacuous there (the tail sums past 1), so only the near-set number is available. That is an *upper* estimate of full-corpus accuracy, since adding chunks can only add competitors.
+
+**Takeaway:** scoring against the whole corpus instead of a handed-over shortlist changes nothing at the operating point. At ratio 300, the most noise fp16 tolerates (+1.9% perplexity), any 8-layer participant identifies the retrieved review among all 23,533 with provable 100% accuracy on these 40 queries. The corpus does make the attack harder at high noise (ratio 1000, 8 layers: 0.87 → ~0.67), but those ratios already cost +28% perplexity in fp16 and break bf16. The 9a conclusion stands. The attacker also does not need the retriever or the query: its own pass over the corpus is enough.
+
+**How few layers are enough?** (`analyze_fewlayers.py`, offline from saved data, so no GPU run; every contiguous window of w layers, averaged over window positions; `results/rag_fullcorpus/FEWLAYERS.txt`). Accuracy against all 23,533 chunks at ratio 300, the fp16 operating point:
+
+| layers seen | near set (upper estimate) | proven lower bound |
+|---|---|---|
+| 1 | 0.844 | — (vacuous) |
+| 2 | 0.996 | 0.843 |
+| 4 | 1.000 | 1.000 |
+| 8 | 1.000 | 1.000 |
+
+At ratio 1000 (+28% perplexity, fp16), the near set is 0.04 / 0.10 / 0.27 / 0.67 / 0.97 for 1 / 2 / 4 / 8 / 16 layers. **Splitting the model finer does not save fp16.** A participant holding only 4 layers is still provably 100% at ratio 300, and even a single layer identifies the document ~84% of the time out of 23,533. Hiding the document from a 1-layer participant needs ratio ~1000, which fp16 cannot afford and which breaks bf16.
+
+### 9g. Realistic attacker: natural questions, built from scratch (`rag_scratch_attack.py`, `run_rag_pia.sh`)
+
+**Why (decision 2026-11-26).** A realistic attacker never sees any true token and faces natural questions, not templates, so 9g rebuilds the question (and, without the corpus, the document) from its own guesses only.
+
+**Questions.** 220 natural questions (`data/rag/natural_questions.jsonl`), written by Claude, one per randomly sampled review (seed 7). Styles are varied: lowercase/typos, abbreviations, long and short, comparisons, complaints. They paraphrase and do not copy review text. The retrieved doc is still BM25 top-1. It equals the review the question was written for in 67% of cases; the rest retrieve a similar review, which is also realistic. Built with `build_rag_data.py --questions-jsonl ... --out-dir data/rag_natural`: 219 queries (one duplicate retrieval dropped), 50% same-airline decoys.
+
+**Attacker** (`rag_scratch_attack.py`). Beam search (beam 4), never given a true token. Candidates per step:
+- the LM top-32 given the beam's *own* prefix;
+- if layer 0 is observed, the 16 tokens whose post-LN0 embedding is nearest to the masked up_in[0].
+
+Both use only public weights and the GPU's view. Candidate score = beam score + LM log-prob (MAP only) − ½·Σ_layers ||act − O||²/σ_l², with one fixed mask draw per prompt and per-layer σ = ratio × RMS. Modes:
+- **MAP:** LM + observation;
+- **ML:** observation only;
+- **LM only:** no observation, the language-guessing baseline. **The leakage is attack − LM only.**
+
+Public information it gets: the template text and the lengths. Two settings:
+- `corpus`: the document is already identified (9a/9e) and it decodes the question;
+- `scratch`: it decodes the document and then the question.
+
+**Original PIA on the same prompts** (`run_rag_pia.sh`, `analyze_rag_pia.py`): `invert.py`, unchanged original algorithm, on 10 natural-question prompts with the layer-24 view as in Part 4. **Trimmed to a sanity check (decision 2026-11-26):** undefended baseline + naive at ratio 10. Part 4 already showed PIA collapses at low σ, and 9g's beam attacker is the real test, so a full sweep (~5 GPU-hours) would add little. The sanity check confirms (a) PIA works on RAG prompts undefended and (b) the published attack already fails at low noise. tee-sigma = ratio × RMS(down_in, L24) = ratio × 0.2233. Ratios 1–300, plus the undefended baseline.
+
+**Results** (2026-11-27). Token accuracy on the span; `results/rag_scratch/SUMMARY_{corpus,scratch}.txt`, `results/rag_pia/SUMMARY.txt`.
+
+*Corpus setting: document known, decode the question.* 100 natural questions, mean 24 tokens. LM only: 0.033. Ceiling (true token in LM top-32 given the true prefix): 0.862.
+
+| ratio | 10 | 30 | 100 | 300 | 1000 |
+|---|---|---|---|---|---|
+| MAP all 32 | 0.943 | 0.750 | 0.522 | 0.112 | 0.034 |
+| MAP L0-7 | 0.942 | 0.580 | 0.244 | 0.050 | 0.029 |
+| ML all 32 | 0.943 | 0.757 | 0.511 | 0.034 | 0.005 |
+| ML L0-7 | 0.944 | 0.620 | 0.160 | 0.007 | 0.000 |
+
+*Scratch setting: no corpus, decode the document and then the question.* 30 prompts. LM only: doc 0.009, question 0.005.
+
+| ratio | 30 | 100 | 300 |
+|---|---|---|---|
+| doc, MAP all 32 / L0-7 | 0.621 / 0.439 | 0.110 / 0.035 | 0.009 / 0.007 |
+| question, MAP all 32 / L0-7 | 0.597 / 0.369 | 0.104 / 0.036 | 0.005 / 0.005 |
+
+*Whole prompt* (doc + question tokens, weighted 128 : ~24, MAP). With corpus, doc accuracy = doc-ID = 1.0 at ratio ≤ 300 (9e).
+
+| ratio | 30 | 100 | 300 |
+|---|---|---|---|
+| with corpus, all 32 / L0-7 | 0.960 / 0.933 | 0.924 / 0.880 | **0.859 / 0.849** |
+| no corpus, all 32 / L0-7 | 0.617 / 0.428 | 0.109 / 0.035 | **0.008 / 0.007** |
+
+*Original PIA* (`invert.py` unchanged, layer-24 view, 10 prompts):
+
+| cell | doc | question |
+|---|---|---|
+| no defense | 0.835 | 0.778 |
+| ratio 10 | 0.213 | 0.103 |
+
+**Takeaways.**
+1. **Against an attacker without the corpus, ratio 300 hides the prompt completely** (realistic attacker = LM-only guessing).
+2. **With the corpus, ratio 300 still yields 85% of the whole prompt.** The document is identified exactly (9e). The question stays mostly hidden: 5% (8 layers) and 11% (all 32), against 3% from guessing. It leaks at ratio 100: 24% / 52%. Knowing the document helps rebuild the question (52% vs 10% from scratch at r=100, all layers).
+3. **The original PIA is a weak test of this defense.** At ratio 10 it gets 10% of the question where the beam attacker gets 94%. This matches Part 4: its collapse is an optimization failure, not security.
+4. **Answer to the proposal: outcome 3.** The noise that makes the corpus attack fail (ratio ≳3000–10000) breaks fp16 and bf16. In fp32 it is affordable for accuracy (9b), at a speed cost.
+
+
+### Limitations of the RAG setup
+
+- **One retrieved chunk per prompt** (the proposal's setup). Real RAG often concatenates the top 3–5 chunks. With several chunks, each chunk's activations depend on the chunks before it. The attacker would then identify them in order (chunk 1 first, then chunk 2 given chunk 1, …). We expect this to be equally easy, but it is not measured.
+- **LLM-written questions.** Skytrax has no real user questions, so the 9g questions are written by Claude: natural, but not real user logs.
+- **BM25 retriever.** Real systems often use dense (embedding) retrievers. The retriever only determines which decoys are on the shortlist; 9e removes the shortlist entirely.
+- **No vector database.** Production RAG stores chunks in a vector DB (FAISS, Chroma, pgvector, …). That is just storage plus search. It decides *which* chunk is retrieved but never touches the attacked GPU. The GPU only ever sees the prompt with the chunk pasted in, whatever store the chunk came from. The attack needs a copy of the *documents*, not the database software or its index. Swapping BM25 for a vector DB would change which review is retrieved for a query, but not what the attacker observes or how it scores. (Out of scope: if the retriever's embedding model also runs on an untrusted GPU, the query embedding is a separate leak surface.)
+- **No answer generation.** Every activation the attacker uses is produced while the prompt is processed (prefill). Generating an answer would only add more views of the same prompt.
+
+### 9f. Figures (`plot_final.py` → `results/rag_figures/`, copies in `docs/figures/`)
+
+**Final figures (2026-11-28, `plot_final.py`). Use these for the presentation:**
+
+- `final0_prior.png` (added 2026-12-01): background slide on ordinary prompts, no corpus. The prior-work sweep (Part 4: original PIA and the Mahalanobis PIA, 25 prompts, layer-24 view; absolute σ converted to noise ratio as σ / RMS(down_in, L24) = σ / 0.2233, so σ = 10 ≈ ratio 45) next to the 9g from-scratch attacker's whole-prompt accuracy (8 layers and all 32). The two curves use different prompts and views, so read them as "PIA gives up early; a stronger attacker needs ratio ~300", not as a matched comparison.
+- `final1_headline.png`: what leaks vs noise, in two panels: an 8-layer GPU (L0–7) and a whole-model GPU. Lines:
+  - which review (full-corpus near-set estimate, 9e);
+  - the user's question with the corpus known (9g MAP);
+  - the whole prompt without the corpus (9g scratch, doc + question weighted by token count).
+
+  Also marked: the bf16 and fp16 limits (last ratio with ≤ +2% perplexity), a shaded "needs fp32" region, and the 3% guessing baseline.
+- `final2_utility.png`: perplexity vs ratio for GPU math in fp16, bf16 and fp32. fp16's overflow at ratio 3000 is marked, and the band shows the noise needed to hide the document (3000–10000).
+- `final3_layers.png`: exact-review accuracy (of 23,533) vs the number of layers hosted, at ratios 300 / 1000 / 3000 (from `fewlayers.json`).
+- `final4_attackers.png`: question recovery, original PIA vs our attacker, with no noise and at ratio 10. **Dropped from the deck (2026-12-01):** it is not like-for-like. The 94% bar has the document already identified and sees 8 layers × 2 views; PIA sees one layer and no corpus. `final0_prior.png` makes the same point on no-corpus prompts.
+- `final5_fp32_speed.png`: measured fp32 slowdown on the RTX 4090 vs the A100/H100 datasheet ~16×.
+
+### Not done yet
+
+- Repeated retrieval of the same document across queries, which gives the attacker more fresh-noise looks.
+- Several retrieved chunks per prompt (top 3–5).
+- Exact integer masking (Slalom-style).
